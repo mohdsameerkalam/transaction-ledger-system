@@ -1,0 +1,35 @@
+Postgresql objects 
+
+database ->  CREATE DATABASE ledger_db;
+
+Schema: Schemas organize tables.
+Inside every database:
+public
+example :public.users, public.accounts
+
+Tables:
+tables store data. e.g. users, accounts, transactions, ledger_entries
+
+Columns: are the vertical fields that store a specific type of information for every record.
+eg- id:integer, name:string
+
+1- Creating database
+CREATE DATABASE ledger_db;
+2️- Connecting to database
+psql -U postgres
+3️- Switching database
+\c ledger_db
+4️- Listing tables
+\dt
+5️- PostgreSQL connection string
+From .env:
+postgresql://postgres:postgres123@localhost:5432/ledger_db
+This contains:
+
+Part	Meaning
+postgresql	database type
+postgres	username
+postgres123	password
+localhost	host
+5432	port
+ledger_db	database

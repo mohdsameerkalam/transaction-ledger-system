@@ -1,0 +1,11 @@
+What is Double-Entry Ledger?
+Every transfer creates two entries.
+ledger_entries
+-----------------------------------
+account_id | transaction_id | amount
+A          | 10             | -100
+B          | 10             | +100
+Why two entries?
+Because money must leave one account and enter another.
+This guarantees:
+Total system balance remains consistent

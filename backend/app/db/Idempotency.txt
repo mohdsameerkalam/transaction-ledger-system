@@ -1,0 +1,43 @@
+Idempotency in databases means that executing the same operation multiple times results in the same final database state as executing it once. Repeating the operation does not create additional changes after the first successful execution.
+A payment system uses idempotency to make sure a user is not charged multiple times if the same request is retried.
+Suppose a user pays ₹500 on an e-commerce website.
+
+The application inserts the payment into the database:
+
+INSERT INTO payments (payment_id, user_id, amount)
+VALUES (P12345, 101, 500);
+
+Sometimes due to network issues, the client might retry the same request.
+If the same query runs again with the same payment_id, the database prevents duplicates because payment_id is unique (primary key).
+
+Result in the table:
+
+payment_id	user_id	amount
+P12345	101	500
+
+Even if the request is sent multiple times, only one payment record exists.
+
+Final database state remains the same, so the operation behaves idempotently.
+
+for my case?
+
+| Column     | Purpose                        |
+| ---------- | ------------------------------ |
+| id         | primary key                    |
+| key        | idempotency key sent by client |
+| response   | stored response                |
+| created_at | timestamp                      |
+
+with idempotency our flow
+Client Request
+      │
+Check Idempotency Table
+      │
+ ┌───────────────┐
+ │ Key exists ?  │
+ └───────┬───────┘
+         │
+   YES ──┘ → return stored response
+         │
+         ▼
+Execute Transfer
