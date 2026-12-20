@@ -1,151 +1,91 @@
-import hashlib
-import json
-import logging
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from sqlalchemy.exc import IntegrityError
+from fastapi import APIRouter, Depends, Header, Query, Request
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.rate_limiter import limiter
-from app.db import models
+from app.core.security import Principal, get_current_principal
 from app.db.database import get_db
-from app.schemas.transfer import TransferRequest
+from app.db.models import Account, Transaction
+from app.schemas.transfer import (
+    AccountResponse,
+    LedgerEntryResponse,
+    LedgerPage,
+    TransactionResponse,
+    TransferCreate,
+    TransferResponse,
+)
+from app.services.ledger_query_service import LedgerQueryService
+from app.services.transfer_service import TransferCommand, TransferService
 
-router = APIRouter(tags=["transfers"])
-logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/v1", tags=["ledger"])
+AuthenticatedPrincipal = Annotated[Principal, Depends(get_current_principal)]
+DatabaseSession = Annotated[Session, Depends(get_db)]
 
 
-@router.post("/transfer")
-@limiter.limit("20/minute")
-def transfer_money(
+@router.post(
+    "/transfers",
+    response_model=TransferResponse,
+    status_code=201,
+    summary="Atomically transfer funds between accounts",
+)
+@limiter.limit(settings.RATE_LIMIT)
+def create_transfer(
     request: Request,
-    transfer_request: TransferRequest,
-    db: Session = Depends(get_db),
-    idempotency_key: str | None = Header(None, alias="idempotency-key"),
-):
-    if not idempotency_key:
-        raise HTTPException(status_code=400, detail="Idempotency-Key header is required")
-
-    if transfer_request.from_account == transfer_request.to_account:
-        raise HTTPException(
-            status_code=400,
-            detail="Sender and receiver accounts must be different",
-        )
-
-    amount_in_paise = int(transfer_request.amount * 100)
-    request_data = transfer_request.model_dump(mode="json")
-    request_hash = hashlib.sha256(
-        json.dumps(request_data, sort_keys=True).encode()
-    ).hexdigest()
-
-    logger.info(
-        "Transfer initiated | from=%s to=%s amount_paise=%s",
-        transfer_request.from_account,
-        transfer_request.to_account,
-        amount_in_paise,
+    body: TransferCreate,
+    principal: AuthenticatedPrincipal,
+    db: DatabaseSession,
+    idempotency_key: Annotated[
+        str,
+        Header(
+            alias="Idempotency-Key",
+            min_length=8,
+            max_length=255,
+            description="A caller-generated unique key for safe retries",
+        ),
+    ],
+) -> JSONResponse:
+    execution = TransferService(db).execute(
+        TransferCommand(**body.model_dump()), idempotency_key, principal
+    )
+    headers = {"Idempotent-Replayed": str(execution.replayed).lower()}
+    return JSONResponse(
+        content=execution.payload,
+        status_code=execution.status_code,
+        headers=headers,
     )
 
-    # Insert the idempotency key before processing. Under PostgreSQL's unique
-    # constraint, concurrent requests with the same key serialize safely.
-    idempotent_record = models.IdempotencyKey(
-        key=idempotency_key,
-        request_hash=request_hash,
-        response=None,
+
+@router.get("/transfers/{transaction_id}", response_model=TransactionResponse)
+def get_transfer(
+    transaction_id: int,
+    principal: AuthenticatedPrincipal,
+    db: DatabaseSession,
+) -> Transaction:
+    return LedgerQueryService(db).get_transaction(transaction_id, principal)
+
+
+@router.get("/accounts/{account_id}", response_model=AccountResponse)
+def get_account(
+    account_id: int,
+    principal: AuthenticatedPrincipal,
+    db: DatabaseSession,
+) -> Account:
+    return LedgerQueryService(db).get_account(account_id, principal)
+
+
+@router.get("/accounts/{account_id}/ledger", response_model=LedgerPage)
+def list_account_ledger(
+    account_id: int,
+    principal: AuthenticatedPrincipal,
+    db: DatabaseSession,
+    after_id: Annotated[int | None, Query(gt=0)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+) -> LedgerPage:
+    entries = LedgerQueryService(db).list_ledger(account_id, principal, after_id, limit)
+    return LedgerPage(
+        data=[LedgerEntryResponse.model_validate(entry) for entry in entries],
+        next_cursor=entries[-1].id if len(entries) == limit else None,
     )
-    db.add(idempotent_record)
-
-    try:
-        db.flush()
-    except IntegrityError:
-        db.rollback()
-        existing_key = (
-            db.query(models.IdempotencyKey)
-            .filter(models.IdempotencyKey.key == idempotency_key)
-            .first()
-        )
-
-        if existing_key is None:
-            raise HTTPException(status_code=409, detail="Request is being processed")
-
-        if existing_key.request_hash != request_hash:
-            raise HTTPException(
-                status_code=400,
-                detail="Idempotency key reused with different request",
-            )
-
-        if existing_key.response is None:
-            raise HTTPException(status_code=409, detail="Request is being processed")
-
-        return existing_key.response
-
-    try:
-        sender = (
-            db.query(models.Account)
-            .filter(models.Account.id == transfer_request.from_account)
-            .with_for_update()
-            .first()
-        )
-        if sender is None:
-            raise HTTPException(status_code=404, detail="Sender account not found")
-
-        receiver = (
-            db.query(models.Account)
-            .filter(models.Account.id == transfer_request.to_account)
-            .with_for_update()
-            .first()
-        )
-        if receiver is None:
-            raise HTTPException(status_code=404, detail="Receiver account not found")
-
-        if sender.balance < amount_in_paise:
-            raise HTTPException(status_code=400, detail="Insufficient balance")
-
-        sender.balance -= amount_in_paise
-        receiver.balance += amount_in_paise
-
-        transaction = models.Transaction(amount=amount_in_paise, status="completed")
-        db.add(transaction)
-        db.flush()
-
-        db.add_all(
-            [
-                models.LedgerEntry(
-                    account_id=sender.id,
-                    transaction_id=transaction.id,
-                    amount=-amount_in_paise,
-                ),
-                models.LedgerEntry(
-                    account_id=receiver.id,
-                    transaction_id=transaction.id,
-                    amount=amount_in_paise,
-                ),
-            ]
-        )
-
-        response = {
-            "message": "Transfer completed successfully",
-            "transaction_id": transaction.id,
-            "from_account": sender.id,
-            "to_account": receiver.id,
-            "sender_balance": sender.balance / 100,
-            "receiver_balance": receiver.balance / 100,
-        }
-        idempotent_record.response = response
-        db.commit()
-
-        logger.info(
-            "Transfer completed | transaction_id=%s from=%s to=%s amount_paise=%s",
-            transaction.id,
-            sender.id,
-            receiver.id,
-            amount_in_paise,
-        )
-        return response
-
-    except HTTPException:
-        db.rollback()
-        raise
-    except Exception:
-        db.rollback()
-        logger.exception("Transfer failed")
-        raise HTTPException(status_code=500, detail="Internal server error")

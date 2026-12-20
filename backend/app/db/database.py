@@ -1,34 +1,38 @@
+from collections.abc import Generator
+
 from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, declarative_base
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+
 from app.core.config import settings
 
 
-DATABASE_URL = settings.DATABASE_URL
+class Base(DeclarativeBase):
+    pass
 
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 
-SessionLocal = sessionmaker(  #sessionmaker is a factory that creates new database sessions.
-    autocommit= False, #Changes are NOT automatically committed to the database.
-    autoflush=False,
-    bind=engine # Use this database connection engine for all sessions created by SessionLocal
-)
+def build_engine(database_url: str) -> Engine:
+    options: dict[str, object] = {
+        "pool_pre_ping": True,
+    }
+    if database_url.startswith("sqlite"):
+        options["connect_args"] = {"check_same_thread": False}
+    else:
+        options.update(
+            pool_size=settings.DB_POOL_SIZE,
+            max_overflow=settings.DB_MAX_OVERFLOW,
+            pool_recycle=settings.DB_POOL_RECYCLE_SECONDS,
+        )
+    return create_engine(database_url, **options)
 
-# Flush = sending changes to the database without committing.
-# Normally:
-# SQLAlchemy may auto-flush before queries.
-# That means it pushes pending changes to DB automatically.
 
-# Base class for models
-Base = declarative_base()
+engine = build_engine(settings.DATABASE_URL)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
-#  Dependencies for FastAPI
-def get_db():
-    db= SessionLocal()
+
+def get_db() -> Generator[Session, None, None]:
+    db = SessionLocal()
     try:
         yield db
     finally:
         db.close()
-
-# Code before yield runs first:
-# The yielded value (db) is injected into your route
-# After the request finishes, the code after yield runs

@@ -1,82 +1,70 @@
-from app.db import models
+import pytest
+from sqlalchemy.exc import IntegrityError
+
+from app.db.models import Account, LedgerEntry, Transaction
+from tests.factories import create_scenario, payload
 
 
-def create_accounts(db_session, sender_balance=10_000, receiver_balance=5_000):
-    sender_user = models.User(name="Sender", email="ledger-sender@example.com")
-    receiver_user = models.User(name="Receiver", email="ledger-receiver@example.com")
-    db_session.add_all([sender_user, receiver_user])
-    db_session.flush()
-
-    sender = models.Account(user_id=sender_user.id, balance=sender_balance)
-    receiver = models.Account(user_id=receiver_user.id, balance=receiver_balance)
-    db_session.add_all([sender, receiver])
-    db_session.commit()
-    return sender, receiver
+def post_transfer(client, scenario, key="idem-ledger-001", amount=1_000):
+    headers = {**scenario.headers, "Idempotency-Key": key}
+    return client.post("/v1/transfers", json=payload(scenario, amount), headers=headers)
 
 
-def test_ledger_balance_invariant(client, db_session):
-    sender, receiver = create_accounts(db_session)
-    response = client.post(
-        "/transfer",
-        json={"from_account": sender.id, "to_account": receiver.id, "amount": 50},
-        headers={"idempotency-key": "ledger-test-1"},
-    )
+def test_double_entry_ledger_is_balanced_and_complete(client, db_session):
+    scenario = create_scenario(db_session, suffix="balanced")
+    response = post_transfer(client, scenario)
 
-    assert response.status_code == 200
-    transaction = db_session.query(models.Transaction).one()
-    entries = (
-        db_session.query(models.LedgerEntry)
-        .filter(models.LedgerEntry.transaction_id == transaction.id)
-        .all()
-    )
-    assert sum(entry.amount for entry in entries) == 0
-
-
-def test_exactly_two_ledger_entries_are_created(client, db_session):
-    sender, receiver = create_accounts(db_session)
-    response = client.post(
-        "/transfer",
-        json={"from_account": sender.id, "to_account": receiver.id, "amount": 20},
-        headers={"idempotency-key": "ledger-test-2"},
-    )
-
-    assert response.status_code == 200
-    transaction = db_session.query(models.Transaction).one()
-    entries = (
-        db_session.query(models.LedgerEntry)
-        .filter(models.LedgerEntry.transaction_id == transaction.id)
-        .all()
-    )
+    transaction = db_session.get(Transaction, response.json()["id"])
+    entries = transaction.ledger_entries
     assert len(entries) == 2
+    assert sum(entry.amount for entry in entries) == 0
+    assert {entry.entry_type for entry in entries} == {"debit", "credit"}
+    assert {entry.account_id for entry in entries} == {
+        scenario.sender.id,
+        scenario.receiver.id,
+    }
 
 
-def test_ledger_debit_and_credit_are_correct(client, db_session):
-    sender, receiver = create_accounts(db_session)
-    response = client.post(
-        "/transfer",
-        json={"from_account": sender.id, "to_account": receiver.id, "amount": 30},
-        headers={"idempotency-key": "ledger-test-3"},
+def test_ledger_captures_balance_after_posting(client, db_session):
+    scenario = create_scenario(db_session, suffix="snapshot")
+    post_transfer(client, scenario, amount=2_000)
+
+    debit = db_session.query(LedgerEntry).filter_by(entry_type="debit").one()
+    credit = db_session.query(LedgerEntry).filter_by(entry_type="credit").one()
+    assert debit.balance_after == 8_000
+    assert credit.balance_after == 7_000
+
+
+def test_database_rejects_negative_account_balance(db_session):
+    scenario = create_scenario(db_session, suffix="negative-db")
+    scenario.sender.balance = -1
+
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+
+def test_database_rejects_incorrect_ledger_sign(client, db_session):
+    scenario = create_scenario(db_session, suffix="sign")
+    response = post_transfer(client, scenario)
+    transaction_id = response.json()["id"]
+    invalid = LedgerEntry(
+        account_id=scenario.sender.id,
+        transaction_id=transaction_id,
+        entry_type="debit",
+        amount=1,
+        balance_after=1,
     )
+    db_session.add(invalid)
 
-    assert response.status_code == 200
-    transaction = db_session.query(models.Transaction).one()
-    amounts = [
-        entry.amount
-        for entry in db_session.query(models.LedgerEntry)
-        .filter(models.LedgerEntry.transaction_id == transaction.id)
-        .all()
-    ]
-    assert sorted(amounts) == [-3000, 3000]
+    with pytest.raises(IntegrityError):
+        db_session.commit()
 
 
-def test_failure_creates_no_partial_ledger_entries(client, db_session):
-    sender, receiver = create_accounts(db_session, sender_balance=1000)
-    response = client.post(
-        "/transfer",
-        json={"from_account": sender.id, "to_account": receiver.id, "amount": 50},
-        headers={"idempotency-key": "ledger-test-4"},
-    )
+def test_total_account_balance_is_conserved(client, db_session):
+    scenario = create_scenario(db_session, suffix="conservation")
+    before = sum(account.balance for account in db_session.query(Account))
+    post_transfer(client, scenario, amount=3_333)
+    db_session.expire_all()
+    after = sum(account.balance for account in db_session.query(Account))
 
-    assert response.status_code == 400
-    assert db_session.query(models.Transaction).count() == 0
-    assert db_session.query(models.LedgerEntry).count() == 0
+    assert before == after

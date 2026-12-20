@@ -27,3 +27,13 @@ htmlcov/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Generated local artifacts
+.pnpm-store/
+.site-tools/
+frontend/build/
+
+# Generated local artifacts
+.pnpm-store/
+.site-tools/
+frontend/build/

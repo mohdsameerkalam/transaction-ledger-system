@@ -2,28 +2,36 @@ import os
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 os.environ.setdefault("APP_NAME", "Transaction Ledger System")
 os.environ.setdefault("APP_ENV", "test")
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test.db")
+os.environ.setdefault("API_KEY_PEPPER", "test-pepper-at-least-sixteen-characters")
+os.environ.setdefault("RATE_LIMIT_STORAGE_URI", "memory://")
 
 from app.db.database import Base, get_db  # noqa: E402
 from app.main import app  # noqa: E402
 
-TEST_DATABASE_URL = "sqlite://"
 engine = create_engine(
-    TEST_DATABASE_URL,
+    "sqlite://",
     connect_args={"check_same_thread": False},
     poolclass=StaticPool,
 )
-TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+@event.listens_for(engine, "connect")
+def enable_sqlite_foreign_keys(dbapi_connection, _):
+    dbapi_connection.execute("PRAGMA foreign_keys=ON")
+
+
+TestingSessionLocal = sessionmaker(autoflush=False, expire_on_commit=False, bind=engine)
 app.state.limiter.enabled = False
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture
 def db_session():
     Base.metadata.create_all(bind=engine)
     db = TestingSessionLocal()
@@ -32,6 +40,11 @@ def db_session():
     finally:
         db.close()
         Base.metadata.drop_all(bind=engine)
+
+
+@pytest.fixture
+def db_session_factory():
+    return TestingSessionLocal
 
 
 @pytest.fixture
