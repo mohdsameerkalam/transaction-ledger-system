@@ -21,7 +21,7 @@ jobs:
       API_KEY_PEPPER: ci-pepper-at-least-sixteen-characters
       RATE_LIMIT_STORAGE_URI: memory://
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -61,7 +61,7 @@ jobs:
       API_KEY_PEPPER: ci-pepper-at-least-sixteen-characters
       RATE_LIMIT_STORAGE_URI: memory://
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -98,7 +98,7 @@ jobs:
       API_KEY_PEPPER: ci-pepper-at-least-sixteen-characters
       RATE_LIMIT_STORAGE_URI: memory://
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
